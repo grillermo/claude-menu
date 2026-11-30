@@ -99,11 +99,14 @@ _run_claude_cswap() {
   set -- "${rest[@]}"
 
   # An empty profile means the default ~/.claude login, no cswap at all.
-  local -a cmd
+  # Every launch turns on Claude Code's experimental code mode. It goes through
+  # env(1) as part of the command, not an export: a tmux session runs with the
+  # tmux server's environment, not this shell's.
+  local -a cmd=(env CLAUDE_CODE_EXPERIMENTAL_CODE_MODE=1)
   if [[ -n $profile ]]; then
-    cmd=(cswap run "$profile" -- --dangerously-skip-permissions)
+    cmd+=(cswap run "$profile" -- --dangerously-skip-permissions)
   else
-    cmd=(command claude --dangerously-skip-permissions)
+    cmd+=(claude --dangerously-skip-permissions)
   fi
 
   if (( ! use_tmux )); then
