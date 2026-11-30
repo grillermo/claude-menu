@@ -336,6 +336,16 @@ func enabledAccounts(accts []account) []account {
 	return out
 }
 
+// soleAccount returns the email of the only account when there is exactly one
+// and it is enabled, so the picker can be skipped. A lone disabled account
+// still opens the picker, where it can be re-enabled.
+func soleAccount(accts []account) string {
+	if len(accts) == 1 && !accts[0].Disabled {
+		return accts[0].Email
+	}
+	return ""
+}
+
 func find(accts []account, email string) account {
 	for _, a := range accts {
 		if a.Email == email {
@@ -452,6 +462,12 @@ func main() {
 		}
 		fmt.Fprintln(os.Stderr, "No account has known usage below 100%; pick one")
 		// fall through to the interactive picker
+	}
+
+	// --- only one account: nothing to pick ---
+	if only := soleAccount(accts); only != "" {
+		fmt.Println(only)
+		return
 	}
 
 	// --- interactive picker ---

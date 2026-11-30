@@ -179,3 +179,18 @@ func TestSequenceEmails(t *testing.T) {
 		t.Fatal("want an error for a missing file")
 	}
 }
+
+func TestSoleAccount(t *testing.T) {
+	one := buildAccounts([]string{"a@x"}, nil, map[string]bool{})
+	if got := soleAccount(one); got != "a@x" {
+		t.Errorf("one enabled account: got %q, want a@x", got)
+	}
+	oneOff := buildAccounts([]string{"a@x"}, nil, map[string]bool{"a@x": true})
+	if got := soleAccount(oneOff); got != "" {
+		t.Errorf("one disabled account: got %q, want picker (\"\")", got)
+	}
+	two := buildAccounts([]string{"a@x", "b@x"}, nil, map[string]bool{"b@x": true})
+	if got := soleAccount(two); got != "" {
+		t.Errorf("two accounts: got %q, want picker (\"\")", got)
+	}
+}
