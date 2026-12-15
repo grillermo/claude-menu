@@ -110,6 +110,17 @@ _run_claude_cswap() {
   fi
 
   if (( ! use_tmux )); then
+    # Someone else made the tmux session we run in (VVTerm runs
+    # "clauto --no-tmux" inside its own): name the conversation after it.
+    if [[ -n $TMUX ]]; then
+      local outer_session
+      if [[ -n $TMUX_PANE ]]; then
+        outer_session=$(tmux display-message -p -t "$TMUX_PANE" '#S' 2>/dev/null)
+      else
+        outer_session=$(tmux display-message -p '#S' 2>/dev/null)
+      fi
+      [[ -n $outer_session ]] && cmd+=(--name "$outer_session")
+    fi
     "${cmd[@]}" "$@"
     return $?
   fi
@@ -144,6 +155,10 @@ _run_claude_cswap() {
       (( n++ ))
     done
   fi
+
+  # The conversation takes the tmux session's name, so CloudCLI, the
+  # transcript's custom-title, claude --resume and tmux all call it the same.
+  cmd+=(--name "$session_name")
 
   # Passing argv as separate words avoids re-quoting through a shell. The zsh
   # wrapper holds the pane open when claude fails immediately (bad --resume id,
