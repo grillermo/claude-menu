@@ -3,9 +3,11 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"syscall"
 	"time"
 )
 
@@ -14,44 +16,90 @@ import (
 const agyKey = "agy"
 
 const (
-	// `agy usage` takes about two seconds, so its answer is reused for a while.
-	maxAgyUsageAge  = 5 * time.Minute
-	agyUsageTimeout = 5 * time.Second
+	// `agy usage` takes about two seconds, too long to hold a launch, so a
+	// launch only ever reads the last saved answer. One older than
+	// agyRefreshAge also starts a background refresh for the next launch.
+	agyRefreshAge = time.Minute
+	// Past this the refreshes must be failing (signed out, offline): unknown.
+	maxAgyUsageAge  = 24 * time.Hour
+	agyUsageTimeout = 20 * time.Second
 )
 
-// loadAgyUsage returns agy's Gemini quota, the one its default model draws on.
+// loadAgyUsage returns agy's Gemini quota, the one its default model draws on,
+// from the saved answer, calling refresh when that is missing or getting old.
 // Unknown usage comes back as nil figures, which --auto never picks.
-func loadAgyUsage(cachePath string, now time.Time) usageRow {
-	if cachePath != "" {
-		if st, err := os.Stat(cachePath); err == nil && now.Sub(st.ModTime()) < maxAgyUsageAge {
-			if body, err := os.ReadFile(cachePath); err == nil {
-				if row, ok := parseAgyUsage(body); ok {
-					return row
-				}
-			}
-		}
+func loadAgyUsage(cachePath string, now time.Time, refresh func()) usageRow {
+	unknown := usageRow{Email: agyKey}
+	st, err := os.Stat(cachePath)
+	if err != nil {
+		refresh()
+		return unknown
 	}
+	age := now.Sub(st.ModTime())
+	if age > agyRefreshAge {
+		refresh()
+	}
+	body, err := os.ReadFile(cachePath)
+	if err != nil || age > maxAgyUsageAge {
+		return unknown
+	}
+	row, ok := parseAgyUsage(body, now)
+	if !ok {
+		return unknown
+	}
+	return row
+}
+
+// startAgyRefresh runs this binary with --refresh-agy in its own session, so it
+// outlives the launch. Its output goes to /dev/null: the shell wrapper reads
+// our stdout and would otherwise wait for it to close.
+func startAgyRefresh() {
+	self, err := os.Executable()
+	if err != nil {
+		return
+	}
+	cmd := exec.Command(self, "--refresh-agy")
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+	_ = cmd.Start()
+}
+
+// refreshAgyUsage asks agy for its usage and saves a usable answer, replacing
+// the file atomically since a launch may be reading it.
+func refreshAgyUsage(cachePath string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), agyUsageTimeout)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, "agy", "usage", "--json")
 	cmd.WaitDelay = 500 * time.Millisecond
 	body, err := cmd.Output()
 	if err != nil {
-		return usageRow{Email: agyKey}
+		return err
 	}
-	row, ok := parseAgyUsage(body)
-	if ok && cachePath != "" {
-		// Best effort: without a cache the next launch just asks again.
-		if os.MkdirAll(filepath.Dir(cachePath), 0o755) == nil {
-			_ = os.WriteFile(cachePath, body, 0o600)
-		}
+	if _, ok := parseAgyUsage(body, time.Now()); !ok {
+		return errors.New("agy usage: no Gemini quota in the answer")
 	}
-	return row
+	dir := filepath.Dir(cachePath)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(dir, ".agy-usage-*")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(tmp.Name())
+	_, err = tmp.Write(body)
+	if cerr := tmp.Close(); err == nil {
+		err = cerr
+	}
+	if err != nil {
+		return err
+	}
+	return os.Rename(tmp.Name(), cachePath)
 }
 
 // parseAgyUsage reads `agy usage --json`, which reports the fraction left in
-// each window, into percent used. ok is false unless both windows are there.
-func parseAgyUsage(body []byte) (usageRow, bool) {
+// each window, into percent used. A window whose reset time has passed since the
+// answer was saved counts as unused. ok is false unless both windows are there.
+func parseAgyUsage(body []byte, now time.Time) (usageRow, bool) {
 	row := usageRow{Email: agyKey}
 	var out struct {
 		Command struct {
@@ -60,6 +108,7 @@ func parseAgyUsage(body []byte) (usageRow, bool) {
 					Buckets []struct {
 						ID        string   `json:"id"`
 						Remaining *float64 `json:"remaining_fraction"`
+						Reset     string   `json:"reset_time"`
 					} `json:"buckets"`
 				} `json:"groups"`
 			} `json:"data"`
@@ -74,6 +123,9 @@ func parseAgyUsage(body []byte) (usageRow, bool) {
 				continue
 			}
 			used := (1 - *b.Remaining) * 100
+			if t, err := time.Parse(time.RFC3339, b.Reset); err == nil && now.After(t) {
+				used = 0
+			}
 			switch b.ID {
 			case "gemini-5h":
 				row.Five = &used

@@ -415,6 +415,12 @@ func main() {
 			unattended = true
 		case "--with-agy":
 			withAgy = true
+		case "--refresh-agy": // the background half of --with-agy
+			if err := refreshAgyUsage(agyCachePath()); err != nil {
+				fmt.Fprintln(os.Stderr, err)
+				os.Exit(1)
+			}
+			return
 		case "--args":
 			if i+1 < len(argv) {
 				i++
@@ -430,7 +436,7 @@ func main() {
 
 	agyCh := make(chan usageRow, 1)
 	if withAgy {
-		go func() { agyCh <- loadAgyUsage(agyCachePath(), time.Now()) }()
+		go func() { agyCh <- loadAgyUsage(agyCachePath(), time.Now(), startAgyRefresh) }()
 	}
 
 	liveEmails, err := liveAccountEmails()
