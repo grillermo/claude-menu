@@ -13,7 +13,8 @@
 # --continue, resuming the newest conversation in this directory. cswap shares
 # one chat history across accounts, so which account resumes it doesn't matter.
 #
-# agy is a candidate too, in the menu and for `clauto`, on plain launches.
+# `claude`, `clauto`, `clauton` and `cla` are Claude-only. For launching either
+# Claude or agy, see ~/c/agent-menu.
 #
 # This file is sourced from ~/c/zsh/programs.zsh (register_fn) and depends on
 # nothing else there.
@@ -249,29 +250,10 @@ _claude_menu_build() {
 #                  instead of showing the menu (for headless relaunches)
 # Everything after those is claude's own argv: forwarded to the launch, and
 # shown in the picker header.
-#
-# agy (the Antigravity CLI) competes as one more candidate, by its Gemini
-# quota, when the launch is one it can take over: see _claude_agy_args.
 _claude_menu() {
-  local -i auto=0 unattended=0 with_agy=0
+  local -i auto=0 unattended=0
   [[ ${1:-} == --auto ]]       && { auto=1; shift }
   [[ ${1:-} == --unattended ]] && { unattended=1; shift }
-
-  local -a agy_args=()
-  if (( ! unattended )) && _claude_agy_args "$@"; then
-    with_agy=1
-    # Usage moves between launches, so --auto must first return to the session
-    # this directory + branch already has, whichever program is in it.
-    if (( auto && ! ${agy_args[(I)--new-session]} && ! ${agy_args[(I)--no-tmux]} )); then
-      local slug=$(_claude_session_slug)
-      if tmux has-session -t "=claude-$slug" 2>/dev/null; then
-        with_agy=0
-      elif tmux has-session -t "=agy-$slug" 2>/dev/null; then
-        agy "${agy_args[@]}"
-        return $?
-      fi
-    fi
-  fi
 
   _claude_menu_build || return 1
 
@@ -283,7 +265,6 @@ _claude_menu() {
   local -a flags=()
   (( auto ))       && flags+=(--auto)
   (( unattended )) && flags+=(--unattended)
-  (( with_agy ))   && flags+=(--with-agy)
   [[ -n "$*" ]]    && flags+=(--args "$*")
 
   local email
@@ -296,43 +277,7 @@ _claude_menu() {
     return $(( st ? st : 1 ))
   fi
 
-  if [[ $email == agy ]]; then
-    wait $_CLAUDE_PRETRUST_PID 2>/dev/null
-    _CLAUDE_PRETRUST_PID=
-    agy "${agy_args[@]}"
-    return $?
-  fi
-
   _run_claude_cswap "$email" "$@"
-}
-
-# Whether agy can take this launch, leaving its argv in the caller's agy_args.
-# Only our own tmux flags and one prompt carry over; any claude flag keeps the
-# launch on Claude. So does a prompt that is a single word or a /command, which
-# may be a claude subcommand (`claude mcp`) or skill.
-_claude_agy_args() {
-  whence -p agy >/dev/null || return 1
-  # The bin/ shims source only this file, so fetch the wrapper when it's missing.
-  if (( ! ${+functions[agy]} )); then
-    [[ -r $HOME/c/zsh/programs/agy.zsh ]] || return 1
-    source "$HOME/c/zsh/programs/agy.zsh"
-  fi
-  agy_args=()
-  local arg
-  local -i prompts=0
-  for arg in "$@"; do
-    case $arg in
-      --no-tmux|--new-session) agy_args+=("$arg") ;;
-      --dangerously-skip-permissions) ;;
-      -*|/*) return 1 ;;
-      *[[:space:]]*)
-        (( prompts++ == 0 )) || return 1
-        agy_args+=(-i "$arg")
-        ;;
-      *) return 1 ;;
-    esac
-  done
-  return 0
 }
 
 # Whether claude's argv already names what to resume: --resume/-r (with or
