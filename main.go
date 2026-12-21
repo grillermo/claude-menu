@@ -7,7 +7,7 @@
 // shell wrapper does the actual cswap launch.
 //
 // Actions under the list:
-//   - open Claude:     return the cursor account (what Enter does by default)
+//   - open:     return the cursor account (what Enter does by default)
 //   - disable account: add it to the disabled file and move it to the Disabled
 //     section, keeping the picker open
 //   - enable account:  the reverse, shown only on a disabled row
@@ -16,6 +16,9 @@
 // (lowest 5h, then lowest 7d, among enabled accounts under 100%). If none
 // qualifies it shows the picker, unless --unattended, which prints the first
 // enabled account instead. --args "<text>" is shown in the header only.
+//
+// --with-agy adds agy (the Antigravity CLI) as one more candidate, measured by
+// its Gemini quota and printed as "agy"; see agy.go.
 package main
 
 import (
@@ -401,7 +404,7 @@ func menuRows(accts []account) []chicle.Row {
 }
 
 func main() {
-	var auto, unattended bool
+	var auto, unattended, withAgy bool
 	var argsLabel string
 	argv := os.Args[1:]
 	for i := 0; i < len(argv); i++ {
@@ -410,6 +413,8 @@ func main() {
 			auto = true
 		case "--unattended":
 			unattended = true
+		case "--with-agy":
+			withAgy = true
 		case "--args":
 			if i+1 < len(argv) {
 				i++
@@ -423,6 +428,11 @@ func main() {
 	usageCh := make(chan map[string]usageRow, 1)
 	go func() { usageCh <- defaultUsageSources().load(time.Now()) }()
 
+	agyCh := make(chan usageRow, 1)
+	if withAgy {
+		go func() { agyCh <- loadAgyUsage(agyCachePath(), time.Now()) }()
+	}
+
 	liveEmails, err := liveAccountEmails()
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
@@ -434,6 +444,13 @@ func main() {
 	}
 
 	usage := <-usageCh
+	if withAgy {
+		if usage == nil {
+			usage = map[string]usageRow{}
+		}
+		liveEmails = append(liveEmails, agyKey)
+		usage[agyKey] = <-agyCh
+	}
 	dpath := disabledPath()
 	disabled := readDisabled(dpath)
 	accts := buildAccounts(liveEmails, usage, disabled)
@@ -507,14 +524,14 @@ func buildConfig(liveEmails []string, usage map[string]usageRow, disabled map[st
 		{Title: "7D"},
 	}
 
-	title := "Which Claude account?"
+	title := "Which account?"
 	if argsLabel != "" {
 		title += "  (claude " + argsLabel + ")"
 	}
 
 	actions := []chicle.Action{
 		{
-			Label: "open Claude",
+			Label: "open",
 			Show:  func(s chicle.Selection) bool { return !disabled[s.Cursor.Key] },
 			Run: func(s chicle.Selection) chicle.Outcome {
 				return chicle.Outcome{Result: s.Cursor.Key, Done: true}

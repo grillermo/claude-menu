@@ -59,4 +59,37 @@ grep -q 'PICKER:--auto --unattended' "$TMP_BIN/err2" || {
   exit 1
 }
 
+# 3. A plain launch offers agy; when the picker returns it, agy gets the prompt via -i.
+printf '#!/bin/sh\n' > "$TMP_BIN/agy"; chmod +x "$TMP_BIN/agy"
+agy() { print -r -- "AGY:$*"; }
+fail() { print -u2 "FAIL $1"; exit 1; }
+cat > "$TMP_BIN/fake-picker" <<'EOF'
+#!/bin/sh
+printf 'PICKER:%s\n' "$*" >&2
+case "$*" in *--with-agy*) echo agy ;; *) echo test@example.com ;; esac
+EOF
+out=$(clauton "fix the tests" 2>"$TMP_BIN/err3")
+[[ "$out" == "AGY:--new-session -i fix the tests" ]] || fail "test 3: $out"
+
+# 4. Claude flags, subcommands, /commands, --last and --unattended stay on Claude.
+for args in "--model sonnet" "--resume abc" "-p" "-e A=1" "--detached" "mcp list" "update" "/loop" "--last" "--unattended"; do
+  clauto --no-tmux ${=args} >/dev/null 2>"$TMP_BIN/err4"
+  ! grep -q -- --with-agy "$TMP_BIN/err4" || fail "test 4 offered agy for: $args"
+done
+
+# 5. --auto returns to the session already running here, without asking the picker for agy.
+slug=$(cd "$REPO_DIR" && _claude_session_slug)
+cd "$REPO_DIR"
+cat > "$TMP_BIN/tmux" <<'EOF'
+#!/bin/sh
+if [ "$1" = "has-session" ]; then [ "$3" = "=$LIVE_SESSION" ]; exit; fi
+printf 'TMUX:%s\n' "$*"
+EOF
+export LIVE_SESSION="agy-$slug"
+out=$(clauto 2>"$TMP_BIN/err5")
+[[ "$out" == "AGY:" && ! -s "$TMP_BIN/err5" ]] || fail "test 5 agy session: $out"
+export LIVE_SESSION="claude-$slug"
+out=$(clauto 2>"$TMP_BIN/err5")
+[[ "$out" == "TMUX:attach -t =claude-$slug" ]] || fail "test 5 claude session: $out"
+
 print "PASS"

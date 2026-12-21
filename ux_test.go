@@ -62,7 +62,7 @@ func TestUXInitialRenderAndDefault(t *testing.T) {
 	m, _ := newMenu(t, map[string]bool{})
 	view := m.View()
 
-	for _, want := range []string{"ACCOUNT", "5H", "7D", "a@x", "b@x", "c@x", "open Claude", "disable account"} {
+	for _, want := range []string{"ACCOUNT", "5H", "7D", "a@x", "b@x", "c@x", "open", "disable account"} {
 		if !strings.Contains(view, want) {
 			t.Errorf("initial view missing %q\n---\n%s", want, view)
 		}
@@ -79,7 +79,7 @@ func TestUXInitialRenderAndDefault(t *testing.T) {
 
 func TestUXOpenReturnsCursorAccount(t *testing.T) {
 	m, _ := newMenu(t, map[string]bool{})
-	// "open Claude" is the default focused action; Enter picks the cursor row.
+	// "open" is the default focused action; Enter picks the cursor row.
 	m = drive(m, key("enter"))
 	if got := m.Result(); got != "c@x" {
 		t.Errorf("Result = %q, want c@x", got)
@@ -133,7 +133,7 @@ func TestUXEnableRestoresRow(t *testing.T) {
 }
 
 func TestUXOpenHiddenOnDisabledRow(t *testing.T) {
-	// With c@x disabled and the cursor on it, "open Claude" must be hidden so a
+	// With c@x disabled and the cursor on it, "open" must be hidden so a
 	// disabled account can't be launched; Enter runs "enable account" instead.
 	m, _ := newMenu(t, map[string]bool{"c@x": true})
 	m = drive(m, key("down"), key("down")) // onto c@x
