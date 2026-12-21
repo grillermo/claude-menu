@@ -82,18 +82,36 @@ _run_claude_cswap() {
   local profile=$1
   shift
 
-  # --no-tmux and --new-session are ours, not claude's — strip them before
-  # anything is forwarded.
-  # So is --dangerously-skip-permissions, which we add ourselves.
-  local -a rest=()
-  local use_tmux=1 new_session=0 arg
-  for arg in "$@"; do
-    case $arg in
+  # --no-tmux, --new-session, --detached, and -e/--env are ours, not claude's —
+  # strip them before anything is forwarded. -p/--print implies --no-tmux (no
+  # interactive TUI) while still forwarding -p/--print to claude.
+  # --dangerously-skip-permissions is also stripped because we add it ourselves.
+  local -a rest=() extra_env=()
+  local use_tmux=1 new_session=0 detached=0
+  while (( $# )); do
+    case $1 in
       --no-tmux) use_tmux=0 ;;
       --new-session) new_session=1 ;;
+      --detached) detached=1 ;;
+      -e|--env)
+        if (( $# < 2 )); then
+          print -u2 -- "claude-menu: $1 requires KEY=VAL"
+          return 2
+        fi
+        shift
+        extra_env+=("$1")
+        ;;
+      -e=*|--env=*)
+        extra_env+=("${1#*=}")
+        ;;
+      -p|--print)
+        use_tmux=0
+        rest+=("$1")
+        ;;
       --dangerously-skip-permissions) ;;
-      *) rest+=("$arg") ;;
+      *) rest+=("$1") ;;
     esac
+    shift
   done
   set -- "${rest[@]}"
 
@@ -101,7 +119,7 @@ _run_claude_cswap() {
   # Every launch turns on Claude Code's experimental code mode. It goes through
   # env(1) as part of the command, not an export: a tmux session runs with the
   # tmux server's environment, not this shell's.
-  local -a cmd=(env CLAUDE_CODE_EXPERIMENTAL_CODE_MODE=1)
+  local -a cmd=(env CLAUDE_CODE_EXPERIMENTAL_CODE_MODE=1 "${extra_env[@]}")
   if [[ -n $profile ]]; then
     cmd+=(cswap run "$profile" -- --dangerously-skip-permissions)
   else
@@ -111,12 +129,12 @@ _run_claude_cswap() {
   if (( ! use_tmux )); then
     # Someone else made the tmux session we run in (VVTerm runs
     # "clauto --no-tmux" inside its own): name the conversation after it.
-    if [[ -n $TMUX ]]; then
+    if [[ -n ${TMUX:-} ]]; then
       local outer_session
-      if [[ -n $TMUX_PANE ]]; then
-        outer_session=$(tmux display-message -p -t "$TMUX_PANE" '#S' 2>/dev/null)
+      if [[ -n ${TMUX_PANE:-} ]]; then
+        outer_session=$(tmux display-message -p -t "$TMUX_PANE" '#S' 2>/dev/null || true)
       else
-        outer_session=$(tmux display-message -p '#S' 2>/dev/null)
+        outer_session=$(tmux display-message -p '#S' 2>/dev/null || true)
       fi
       [[ -n $outer_session ]] && cmd+=(--name "$outer_session")
     fi
@@ -125,7 +143,7 @@ _run_claude_cswap() {
   fi
 
   local base_dir=$(basename "$PWD")
-  local branch_name=$(git branch --show-current 2>/dev/null)
+  local branch_name=$(git branch --show-current 2>/dev/null || true)
   local base
 
   if [[ -n "$branch_name" ]]; then
@@ -160,8 +178,13 @@ _run_claude_cswap() {
       _claude_launch "${cmd[@]}" "$@" || return $?
   fi
 
+  if (( detached )); then
+    print -r -- "$session_name"
+    return 0
+  fi
+
   # Inside tmux, move this client over; attaching would nest.
-  if [[ -n $TMUX ]]; then
+  if [[ -n ${TMUX:-} ]]; then
     tmux switch-client -t "=$session_name"
   else
     command tmux attach -t "=$session_name"
@@ -227,8 +250,8 @@ _claude_menu_build() {
 # shown in the picker header.
 _claude_menu() {
   local -i auto=0 unattended=0
-  [[ $1 == --auto ]]       && { auto=1; shift }
-  [[ $1 == --unattended ]] && { unattended=1; shift }
+  [[ ${1:-} == --auto ]]       && { auto=1; shift }
+  [[ ${1:-} == --unattended ]] && { unattended=1; shift }
 
   _claude_menu_build || return 1
 
@@ -268,8 +291,9 @@ _claude_resumes() {
 }
 
 claude() {
-  # --auto and --last are ours: drop them wherever they are. --last is --auto
-  # plus claude's own --continue (the newest conversation in this directory).
+  # --auto, --last and --unattended are ours: drop them wherever they are.
+  # --last is --auto plus claude's own --continue (the newest conversation in
+  # this directory).
   local -a auto=()
   if (( ${@[(I)--auto]} )); then
     auto=(--auto)
@@ -280,11 +304,15 @@ claude() {
     set -- "${@:#--last}"
     _claude_resumes "$@" || set -- "$@" --continue
   fi
+  if (( ${@[(I)--unattended]} )); then
+    auto+=(--unattended)
+    set -- "${@:#--unattended}"
+  fi
   _claude_menu "${auto[@]}" "$@"
 }
 # Functions, not aliases: launchers like Herdr.app run `zsh -c clauton`, which
 # doesn't expand aliases. unalias first so re-sourcing in an old shell works.
-unalias cla clauto clauton 2>/dev/null
+unalias cla clauto clauton 2>/dev/null || true
 function cla { claude --last "$@"; }
 function clauto { claude --auto "$@"; }
 function clauton { clauto --new-session "$@"; }
@@ -293,7 +321,7 @@ function clauton { clauto --new-session "$@"; }
 # (_cmux_fix_path), after ~/.zshrc has run, which drops --last and the menu.
 # This hook is added later, so it runs right after that one: take claude back,
 # then remove itself. `command claude` still goes through cmux's PATH shim.
-if [[ -n $CMUX_SHELL_INTEGRATION ]]; then
+if [[ -n ${CMUX_SHELL_INTEGRATION:-} ]]; then
   typeset -g _CLAUDE_MENU_FN=$functions[claude]
   _claude_menu_reclaim() {
     functions[claude]=$_CLAUDE_MENU_FN
