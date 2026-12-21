@@ -18,7 +18,8 @@
 // enabled account instead. --args "<text>" is shown in the header only.
 //
 // --with-agy adds agy (the Antigravity CLI) as one more candidate, measured by
-// its Gemini quota and printed as "agy"; see agy.go.
+// its Gemini quota, which my-claude-usage reports next to the Claude accounts,
+// and printed as "agy".
 package main
 
 import (
@@ -38,6 +39,10 @@ import (
 )
 
 const defaultUsageURL = "https://my-claude-usage.chiq.me"
+
+// agyKey stands in for an account email: it is the account_email my-claude-usage
+// gives agy's row, and what the shell wrapper reads as "launch agy".
+const agyKey = "agy"
 
 type account struct {
 	Email    string
@@ -415,12 +420,6 @@ func main() {
 			unattended = true
 		case "--with-agy":
 			withAgy = true
-		case "--refresh-agy": // the background half of --with-agy
-			if err := refreshAgyUsage(agyCachePath()); err != nil {
-				fmt.Fprintln(os.Stderr, err)
-				os.Exit(1)
-			}
-			return
 		case "--args":
 			if i+1 < len(argv) {
 				i++
@@ -434,11 +433,6 @@ func main() {
 	usageCh := make(chan map[string]usageRow, 1)
 	go func() { usageCh <- defaultUsageSources().load(time.Now()) }()
 
-	agyCh := make(chan usageRow, 1)
-	if withAgy {
-		go func() { agyCh <- loadAgyUsage(agyCachePath(), time.Now(), startAgyRefresh) }()
-	}
-
 	liveEmails, err := liveAccountEmails()
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
@@ -451,11 +445,7 @@ func main() {
 
 	usage := <-usageCh
 	if withAgy {
-		if usage == nil {
-			usage = map[string]usageRow{}
-		}
 		liveEmails = append(liveEmails, agyKey)
-		usage[agyKey] = <-agyCh
 	}
 	dpath := disabledPath()
 	disabled := readDisabled(dpath)
