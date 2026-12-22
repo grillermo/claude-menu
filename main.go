@@ -12,10 +12,11 @@
 //     section, keeping the picker open
 //   - enable account:  the reverse, shown only on a disabled row
 //
-// With --auto it skips the UI and prints the account with the most headroom
-// (lowest 5h, then lowest 7d, among enabled accounts under 100%). If none
+// With --auto it skips the UI and prints the enabled account with the best
+// score (see score: the one whose weekly allowance is furthest behind pace,
+// weighed by its 5h headroom), skipping any at 100% in either window. If none
 // qualifies it shows the picker, unless --unattended, which prints the first
-// enabled account instead. --args "<text>" is shown in the header only.
+// enabled account not known to be maxed (or the first enabled one) instead. --args "<text>" is shown in the header only.
 //
 // --with-agy adds agy (the Antigravity CLI) as one more candidate, measured by
 // its Gemini quota, which my-claude-usage reports next to the Claude accounts,
@@ -45,10 +46,11 @@ const defaultUsageURL = "https://my-claude-usage.chiq.me"
 const agyKey = "agy"
 
 type account struct {
-	Email    string
-	Five     *float64 // 5h usage percent, nil when unknown
-	Weekly   *float64 // 7d usage percent, nil when unknown
-	Disabled bool
+	Email         string
+	Five          *float64   // 5h usage percent, nil when unknown
+	Weekly        *float64   // 7d usage percent, nil when unknown
+	WeeklyResetAt *time.Time // when the 7d window resets, nil when unknown
+	Disabled      bool
 }
 
 // maxed reports whether either known usage window is at 100% or more, so the
@@ -149,9 +151,23 @@ func cswapListEmails() ([]string, error) {
 }
 
 type usageRow struct {
-	Email  string   `json:"account_email"`
-	Five   *float64 `json:"five_hour_usage"`
-	Weekly *float64 `json:"weekly_usage"`
+	Email          string   `json:"account_email"`
+	Five           *float64 `json:"five_hour_usage"`
+	Weekly         *float64 `json:"weekly_usage"`
+	WeeklyResetsAt *string  `json:"weekly_resets_at"` // RFC 3339, null when unknown
+}
+
+// weeklyReset parses the row's weekly reset time; nil when absent or malformed
+// (kept a string so one odd timestamp can't sink the whole usage payload).
+func (u usageRow) weeklyReset() *time.Time {
+	if u.WeeklyResetsAt == nil {
+		return nil
+	}
+	t, err := time.Parse(time.RFC3339, *u.WeeklyResetsAt)
+	if err != nil {
+		return nil
+	}
+	return &t
 }
 
 // fetchUsage returns live usage keyed by email from the public usage
@@ -310,28 +326,73 @@ func buildAccounts(liveEmails []string, usage map[string]usageRow, disabled map[
 	for _, e := range liveEmails {
 		a := account{Email: e, Disabled: disabled[e]}
 		if u, ok := usage[e]; ok {
-			a.Five, a.Weekly = u.Five, u.Weekly
+			a.Five, a.Weekly, a.WeeklyResetAt = u.Five, u.Weekly, u.weeklyReset()
 		}
 		accts = append(accts, a)
 	}
 	return accts
 }
 
-// best returns the enabled account with the most headroom: lowest 5h, then
-// lowest 7d, among those whose both figures are known and under 100%. Empty
-// string when nothing qualifies.
-func best(accts []account) string {
+const (
+	weekWindow = 7 * 24 * time.Hour
+	// minWeeklyLeft floors the time to the weekly reset, so an account
+	// resetting in minutes doesn't win by a near-infinite score: no session
+	// can burn a big allowance that fast anyway (the 5h window caps it).
+	minWeeklyLeft = time.Hour
+)
+
+// score ranks a qualifying account for the auto-pick; higher is better.
+//
+// The aim is to drain every account at about the same rate, so nothing is
+// left unused when its week resets. The weekly allowance an account still has
+// (100 - 7d%), spread over the hours until that reset, is how fast it must be
+// used from now on to finish the week empty; the account furthest behind,
+// with the most to spend per hour left, gets the launch. That is weighed by
+// the 5h headroom (100 - 5h%, as a fraction), so an account close to its 5h
+// cap, which would stall the session soon, yields to one that can run.
+//
+// A missing reset time counts as a full week away.
+func score(a account, now time.Time) float64 {
+	left := weekWindow
+	if a.WeeklyResetAt != nil {
+		left = a.WeeklyResetAt.Sub(now)
+	}
+	if left < minWeeklyLeft {
+		left = minWeeklyLeft
+	}
+	weeklyPace := (100 - *a.Weekly) / left.Hours()
+	return weeklyPace * (100 - *a.Five) / 100
+}
+
+// best returns the enabled account with the highest score among those whose
+// both figures are known and under 100% (a used-up week or 5h window is never
+// picked). Ties go to the earlier account. Empty string when none qualifies.
+func best(accts []account) string { return bestAt(accts, time.Now()) }
+
+func bestAt(accts []account, now time.Time) string {
 	email := ""
-	var bf, bw float64
+	var top float64
 	for _, a := range accts {
 		if a.Disabled || a.Five == nil || a.Weekly == nil || a.maxed() {
 			continue
 		}
-		if email == "" || *a.Five < bf || (*a.Five == bf && *a.Weekly < bw) {
-			email, bf, bw = a.Email, *a.Five, *a.Weekly
+		if s := score(a, now); email == "" || s > top {
+			email, top = a.Email, s
 		}
 	}
 	return email
+}
+
+// fallback is the --unattended pick when best finds nothing: the first
+// enabled account not known to be maxed (its usage is unknown), else the
+// first enabled account, since an unattended launch must go somewhere.
+func fallback(enabled []account) string {
+	for _, a := range enabled {
+		if !a.maxed() {
+			return a.Email
+		}
+	}
+	return enabled[0].Email
 }
 
 func enabledAccounts(accts []account) []account {
@@ -364,7 +425,7 @@ func find(accts []account, email string) account {
 }
 
 // menuRows turns accounts into chicle rows: enabled ones first under the
-// "Accounts" section (most-headroom floated to the top, where the cursor
+// "Accounts" section (best-scored floated to the top, where the cursor
 // starts), then disabled ones under "Disabled". With no disabled accounts
 // every row shares a section, so chicle draws no heading.
 func menuRows(accts []account) []chicle.Row {
@@ -469,8 +530,9 @@ func main() {
 			os.Exit(1)
 		}
 		if unattended {
-			fmt.Fprintf(os.Stderr, "No account has known usage below 100%%; launching as %s\n", enabled[0].Email)
-			fmt.Println(enabled[0].Email)
+			e := fallback(enabled)
+			fmt.Fprintf(os.Stderr, "No account has known usage below 100%%; launching as %s\n", e)
+			fmt.Println(e)
 			return
 		}
 		fmt.Fprintln(os.Stderr, "No account has known usage below 100%; pick one")

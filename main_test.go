@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"testing"
+	"time"
 )
 
 func f(v float64) *float64 { return &v }
@@ -48,14 +49,14 @@ func TestMaxed(t *testing.T) {
 func TestBest(t *testing.T) {
 	accts := []account{
 		{Email: "a", Five: f(28), Weekly: f(41)},
-		{Email: "b", Five: f(8), Weekly: f(40)},                // lowest 5h → winner
+		{Email: "b", Five: f(8), Weekly: f(40)},                // most headroom in both → winner
 		{Email: "c", Five: f(0), Weekly: f(0), Disabled: true}, // skipped: disabled
 	}
 	if got := best(accts); got != "b" {
 		t.Errorf("best() = %q, want b", got)
 	}
 
-	// Tie on 5h: lowest 7d wins.
+	// Same 5h: lowest 7d wins.
 	tie := []account{
 		{Email: "x", Five: f(10), Weekly: f(60)},
 		{Email: "y", Five: f(10), Weekly: f(30)},
@@ -64,13 +65,88 @@ func TestBest(t *testing.T) {
 		t.Errorf("best(tie) = %q, want y", got)
 	}
 
-	// Maxed and unknown-usage accounts don't qualify.
+	// Maxed (either window) and unknown-usage accounts don't qualify.
 	none := []account{
 		{Email: "m", Five: f(100), Weekly: f(10)},
+		{Email: "w", Five: f(0), Weekly: f(100)},
 		{Email: "u", Five: nil, Weekly: nil},
 	}
 	if got := best(none); got != "" {
 		t.Errorf("best(none) = %q, want empty", got)
+	}
+}
+
+func at(s string) *time.Time {
+	t, err := time.Parse(time.RFC3339, s)
+	if err != nil {
+		panic(err)
+	}
+	return &t
+}
+
+// Weekly headroom outweighs a slightly lower 5h, so the accounts drain evenly
+// (the live numbers that motivated the formula).
+func TestBestPrefersUnspentWeek(t *testing.T) {
+	now := *at("2026-12-22T20:00:00Z")
+	accts := []account{
+		{Email: "g", Five: f(23), Weekly: f(88), WeeklyResetAt: at("2026-12-24T19:00:00Z")},
+		{Email: "h", Five: f(23), Weekly: f(81), WeeklyResetAt: at("2026-12-24T17:00:00Z")},
+		{Email: "c", Five: f(25), Weekly: f(10), WeeklyResetAt: at("2026-12-24T20:00:00Z")},
+		{Email: "agy", Five: f(25.74), Weekly: f(100), WeeklyResetAt: at("2026-12-25T18:23:43Z")},
+	}
+	if got := bestAt(accts, now); got != "c" {
+		t.Errorf("bestAt = %q, want c", got)
+	}
+}
+
+// With equal usage, the week that resets sooner has more to spend per hour.
+func TestBestPrefersSoonerWeeklyReset(t *testing.T) {
+	now := *at("2026-12-22T00:00:00Z")
+	accts := []account{
+		{Email: "late", Five: f(10), Weekly: f(50), WeeklyResetAt: at("2026-12-28T00:00:00Z")},
+		{Email: "soon", Five: f(10), Weekly: f(50), WeeklyResetAt: at("2026-12-23T00:00:00Z")},
+	}
+	if got := bestAt(accts, now); got != "soon" {
+		t.Errorf("bestAt = %q, want soon", got)
+	}
+}
+
+// An account near its 5h cap yields even with more weekly left.
+func TestBestWeighsFiveHour(t *testing.T) {
+	now := *at("2026-12-22T00:00:00Z")
+	reset := at("2026-12-25T00:00:00Z")
+	accts := []account{
+		{Email: "capped", Five: f(95), Weekly: f(20), WeeklyResetAt: reset},
+		{Email: "free", Five: f(5), Weekly: f(40), WeeklyResetAt: reset},
+	}
+	if got := bestAt(accts, now); got != "free" {
+		t.Errorf("bestAt = %q, want free", got)
+	}
+}
+
+func TestFallbackSkipsMaxed(t *testing.T) {
+	enabled := []account{
+		{Email: "w", Five: f(0), Weekly: f(100)},
+		{Email: "u"},
+	}
+	if got := fallback(enabled); got != "u" {
+		t.Errorf("fallback = %q, want u", got)
+	}
+	if got := fallback(enabled[:1]); got != "w" {
+		t.Errorf("fallback(all maxed) = %q, want w", got)
+	}
+}
+
+func TestWeeklyResetParsing(t *testing.T) {
+	good, bad := "2026-12-25T18:23:43Z", "soon"
+	if r := (usageRow{WeeklyResetsAt: &good}).weeklyReset(); r == nil || !r.Equal(*at(good)) {
+		t.Errorf("weeklyReset(good) = %v", r)
+	}
+	if r := (usageRow{WeeklyResetsAt: &bad}).weeklyReset(); r != nil {
+		t.Errorf("weeklyReset(bad) = %v, want nil", r)
+	}
+	if r := (usageRow{}).weeklyReset(); r != nil {
+		t.Errorf("weeklyReset(nil) = %v, want nil", r)
 	}
 }
 
