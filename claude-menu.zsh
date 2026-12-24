@@ -10,8 +10,10 @@
 # launches straight as that account (`clauton` adds
 # --new-session), e.g. `clauto "fix the
 # failing tests"`. `claude --last` (alias `cla`) does the same with claude's own
-# --continue, resuming the newest conversation in this directory. cswap shares
-# one chat history across accounts, so which account resumes it doesn't matter.
+# --continue, resuming the newest conversation in this directory. That is the
+# newest one the picked account can see: cswap shares one chat history across
+# accounts only from 0.30 on (or with --share-history), and before that each
+# profile has its own. `agentla` (~/c/agent-menu) looks in all of them.
 #
 # `claude`, `clauto`, `clauton` and `cla` are Claude-only. For launching either
 # Claude or agy, see ~/c/agent-menu.
