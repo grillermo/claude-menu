@@ -1,6 +1,7 @@
 package main
 
 import (
+	"math"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -84,8 +85,7 @@ func at(s string) *time.Time {
 	return &t
 }
 
-// Among accounts with about the same 5h usage, weekly headroom decides, so the
-// weeks drain evenly too.
+// Among accounts with about the same 5h usage, weekly headroom decides.
 func TestBestPrefersUnspentWeek(t *testing.T) {
 	now := *at("2026-12-22T20:00:00Z")
 	accts := []account{
@@ -99,7 +99,8 @@ func TestBestPrefersUnspentWeek(t *testing.T) {
 	}
 }
 
-// With equal usage, the week that resets sooner has more to spend per hour.
+// With equal usage, the week that resets sooner goes first: what is left of it
+// expires first.
 func TestBestPrefersSoonerWeeklyReset(t *testing.T) {
 	now := *at("2026-12-22T00:00:00Z")
 	accts := []account{
@@ -138,7 +139,7 @@ func TestBestScreenshot(t *testing.T) {
 		t.Errorf("now: bestAt = %q, want claude", got)
 	}
 	// Once their 5h windows have reset (the poll still shows 95/99%), all
-	// three tie on 5h and the least-used week goes first.
+	// three are about as free and the least-used week goes first.
 	later := *at("2026-12-24T04:55:00Z")
 	if got := bestAt(accts, later); got != "gmail" {
 		t.Errorf("after 5h reset: bestAt = %q, want gmail", got)
@@ -159,21 +160,33 @@ func TestBestFiveHourOutweighsWeekly(t *testing.T) {
 	}
 }
 
-// Exactly 10 points above the lowest 5h is still a tie, decided by the week;
-// anything more is not.
-func TestBestFiveHourTieBoundary(t *testing.T) {
-	now := *at("2026-12-22T00:00:00Z")
-	wk := at("2026-12-25T00:00:00Z")
-	for _, c := range []struct {
-		five float64
-		want string
-	}{{29.9, "fresh"}, {30, "fresh"}, {30.1, "low"}, {31, "low"}} {
-		accts := []account{
-			{Email: "low", Five: f(20), Weekly: f(60), WeeklyResetAt: wk},
-			{Email: "fresh", Five: f(c.five), Weekly: f(10), WeeklyResetAt: wk},
+// agy on 2026-12-24: its 5h window stays near 0% while its week runs out, which
+// kept winning it launches. A nearly spent week loses even to an account close
+// to its 5h cap, and a spent one is never picked.
+func TestBestAvoidsNearlySpentWeek(t *testing.T) {
+	now := *at("2026-12-24T13:48:00Z")
+	for _, week := range []float64{95, 99, 99.9, 100} {
+		for _, five := range []float64{0, 39, 80} {
+			accts := []account{
+				{Email: agyKey, Five: f(2.05), Weekly: f(week), WeeklyResetAt: at("2026-12-25T18:23:43Z")},
+				{Email: "claude", Five: f(five), Weekly: f(61), WeeklyResetAt: at("2026-12-24T20:00:00Z")},
+			}
+			if got := bestAt(accts, now); got != "claude" {
+				t.Errorf("agy week %v, claude 5h %v: bestAt = %q, want claude", week, five, got)
+			}
 		}
-		if got := bestAt(accts, now); got != c.want {
-			t.Errorf("5h at %v: bestAt = %q, want %q", c.five, got, c.want)
+	}
+}
+
+// The week discourages slowly: the same 30 points of it cost little early on
+// and a lot near the end.
+func TestScoreWeeklyCurve(t *testing.T) {
+	for _, c := range []struct{ five, week, want float64 }{
+		{0, 0, 1}, {0, 20, 0.992}, {0, 50, 0.875}, {0, 80, 0.488}, {0, 100, 0},
+		{50, 0, 0.5}, {50, 50, 0.4375}, {100, 0, 0},
+	} {
+		if got := score(account{Five: f(c.five), Weekly: f(c.week)}); math.Abs(got-c.want) > 1e-9 {
+			t.Errorf("score(%v, %v) = %v, want %v", c.five, c.week, got, c.want)
 		}
 	}
 }
@@ -195,9 +208,7 @@ func permutations(accts []account, fn func([]account)) {
 	walk(0)
 }
 
-// Each account is within 10 points of the next, and each has a better week than
-// the one below it, so pairwise comparison would go round in circles. Grouping
-// from the lowest 5h gives the same answer in every order, in the menu too.
+// The pick, and the menu's top row, don't depend on the order of the accounts.
 func TestBestOrderIndependent(t *testing.T) {
 	wk := time.Now().Add(72 * time.Hour)
 	for _, c := range []struct {
@@ -205,7 +216,7 @@ func TestBestOrderIndependent(t *testing.T) {
 		accts []account
 		want  string
 	}{
-		{"chain", []account{
+		{"mixed", []account{
 			{Email: "a", Five: f(0), Weekly: f(60), WeeklyResetAt: &wk},
 			{Email: "b", Five: f(8), Weekly: f(40), WeeklyResetAt: &wk},
 			{Email: "c", Five: f(16), Weekly: f(20), WeeklyResetAt: &wk},
@@ -216,25 +227,25 @@ func TestBestOrderIndependent(t *testing.T) {
 			{Email: "b", Five: f(9), Weekly: f(40), WeeklyResetAt: &wk},
 			{Email: agyKey, Five: f(3), Weekly: f(30), WeeklyResetAt: &wk},
 		}, agyKey},
-		// Accounts that can't take the launch don't set the lowest 5h.
+		// Accounts that can't take the launch are out, however idle.
 		{"unavailable", []account{
 			{Email: "off", Five: f(0), Weekly: f(0), WeeklyResetAt: &wk, Disabled: true},
 			{Email: "spent", Five: f(0), Weekly: f(100), WeeklyResetAt: &wk},
 			{Email: "a", Five: f(20), Weekly: f(50), WeeklyResetAt: &wk},
 			{Email: "b", Five: f(28), Weekly: f(10), WeeklyResetAt: &wk},
 		}, "b"},
-		// The busy gate comes before the tie group: 91 is within 10 of 85.
-		{"busy yields", []account{
+		// One account isn't busy, so the score decides, not the 5h reset.
+		{"one not busy", []account{
 			{Email: "a", Five: f(85), Weekly: f(70), WeeklyResetAt: &wk},
 			{Email: "b", Five: f(91), Weekly: f(5), WeeklyResetAt: &wk},
 			{Email: "c", Five: f(90), Weekly: f(5), WeeklyResetAt: &wk},
-		}, "a"},
-		// All busy with the same reset: weeks a fraction of a point apart.
+		}, "c"},
+		// All busy with the same reset: the score decides.
 		{"all busy", []account{
 			{Email: "a", Five: f(91), Weekly: f(30.8), WeeklyResetAt: &wk},
 			{Email: "b", Five: f(93), Weekly: f(30.4), WeeklyResetAt: &wk},
 			{Email: "c", Five: f(95), Weekly: f(30), WeeklyResetAt: &wk},
-		}, "c"},
+		}, "a"},
 	} {
 		permutations(c.accts, func(p []account) {
 			if got := best(p); got != c.want {
@@ -261,8 +272,7 @@ func TestBestStaleFiveReset(t *testing.T) {
 	}
 }
 
-// A week about to reset doesn't win on a near-infinite rate: an account 30
-// points behind pace beats one 4 points behind that resets in 10 hours.
+// A week about to reset doesn't make up for being nearly spent.
 func TestBestNoBlowupNearReset(t *testing.T) {
 	now := *at("2026-12-22T00:00:00Z")
 	accts := []account{
@@ -286,7 +296,7 @@ func TestBestAllBusyPicksSoonestFiveReset(t *testing.T) {
 	}
 }
 
-// Same week inside the tie group: the lower 5h wins, then the earlier account.
+// Same week: the lower 5h wins, then the earlier account.
 func TestBestTieGoesToLowerFiveHour(t *testing.T) {
 	now := *at("2026-12-22T00:00:00Z")
 	wk := at("2026-12-25T00:00:00Z")
@@ -318,43 +328,6 @@ func TestBestStaleWeeklyReset(t *testing.T) {
 	// The caller's copy is left as polled.
 	if *accts[1].Weekly != 100 {
 		t.Errorf("effective changed the input: %v", *accts[1].Weekly)
-	}
-}
-
-// Over four weeks of steady use, with staggered resets and starting far
-// apart, every account ends each week after the first two at about the same 7d%: they are
-// used at the same rate.
-func TestBestConverges(t *testing.T) {
-	for _, burn := range []float64{0.2, 0.4} { // light use, and heavy enough to run out
-		start := *at("2026-12-21T00:00:00Z")
-		accts := []account{
-			{Email: "a", Five: f(0), Weekly: f(80), WeeklyResetAt: at("2026-12-24T17:00:00Z")},
-			{Email: "b", Five: f(0), Weekly: f(0), WeeklyResetAt: at("2026-12-22T09:00:00Z")},
-			{Email: "c", Five: f(0), Weekly: f(30), WeeklyResetAt: at("2026-12-26T20:00:00Z")},
-		}
-		var ends []float64 // 7d% each week closed at, from week three on
-		const step = 10 * time.Minute
-		for now := start; now.Before(start.Add(4 * weekWindow)); now = now.Add(step) {
-			for i, a := range accts {
-				if !a.WeeklyResetAt.After(now) && now.After(start.Add(2*weekWindow)) {
-					ends = append(ends, *a.Weekly)
-				}
-				accts[i] = effective(a, now)
-			}
-			e := bestAt(accts, now)
-			for i := range accts {
-				if accts[i].Email == e {
-					accts[i].Weekly = f(min(*accts[i].Weekly+burn, 100))
-				}
-			}
-		}
-		lo, hi := 1e9, -1e9
-		for _, w := range ends {
-			lo, hi = min(lo, w), max(hi, w)
-		}
-		if len(ends) < 3 || hi-lo > 3 {
-			t.Errorf("burn %v: weeks ended at %v, want within 3 points", burn, ends)
-		}
 	}
 }
 

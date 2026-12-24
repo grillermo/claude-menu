@@ -12,15 +12,13 @@
 //     section, keeping the picker open
 //   - enable account:  the reverse, shown only on a disabled row
 //
-// With --auto it skips the UI and balances the 5h windows, so that no single
-// account gets locked while the others sit idle: the launch goes to the enabled
-// account with the lowest 5h usage. Accounts within 10 points of the lowest tie,
-// and among those the one used the least per hour of its own week wins (7d% /
-// elapsed share of its week, see projectedWeekly). An account at 90%+ of its 5h
-// window only gets it when all are, and any at 100% in either window never does (see
-// bestAt). If none qualifies it shows the picker, unless --unattended, which
-// prints the first enabled account not known to be maxed (or the first
-// enabled one) instead. --args "<text>" is shown in the header only.
+// With --auto it skips the UI and launches the enabled account with the best
+// score: its free share of the 5h window, scaled down slowly at first and then
+// steeply as its week fills up (see score). An account at 100% in either window
+// never gets it, and when all are at 90%+ of their 5h window the one that resets
+// soonest does (see bestAt). If none qualifies it shows the picker, unless
+// --unattended, which prints the first enabled account not known to be maxed (or
+// the first enabled one) instead. --args "<text>" is shown in the header only.
 //
 // --with-agy adds agy (the Antigravity CLI) as one more candidate, measured by
 // its Gemini quota, which my-claude-usage reports next to the Claude accounts,
@@ -347,15 +345,9 @@ func buildAccounts(liveEmails []string, usage map[string]usageRow, disabled map[
 const (
 	weekWindow = 7 * 24 * time.Hour
 	// fiveHourBusy is the 5h usage at which an account is about to stall a
-	// new session (it hits the 5h cap within minutes), so it only gets the
-	// launch when every candidate is that busy.
+	// new session. When every candidate is that busy, the next 5h reset
+	// matters more than the score.
 	fiveHourBusy = 90.0
-	// minElapsed floors how much of its week an account has used up, for
-	// projectedWeekly.
-	minElapsed = 12 * time.Hour
-	// fiveHourTie is how far above the lowest 5h usage, in points, an account
-	// can be and still count as tied with it, leaving the choice to the week.
-	fiveHourTie = 10.0
 )
 
 // effective returns the account's usage as of now: a window whose reset time
@@ -373,40 +365,37 @@ func effective(a account, now time.Time) account {
 	return a
 }
 
-// projectedWeekly is the 7d% the account would end its week at if it kept
-// the rate it has been used at since its weekly reset: 7d% / elapsed
-// fraction of its week. Lower is better: that account has been used the least
-// per hour of its own week.
+// score rates how good an account is for the next launch, from 0 (a window is
+// used up) to 1 (both untouched): the free share of its 5h window times
+// 1 - week³, with week the used share of its 7d window. Both figures must be known.
 //
-// It decides among accounts whose 5h usage is about the same (see bestAt).
-// Launching the one with the lowest rate raises its rate while the others'
-// fall, so the weeks converge as far as balancing the 5h windows allows,
-// whether reset times are staggered or not.
-//
-// It replaces (100 - 7d%) / hours-left, which blew up near a reset and let a
-// few hours' difference in reset times outweigh tens of weekly points. The
-// elapsed time is floored at minElapsed so a week that just reset ranks
-// first, but isn't swung by every point of its first hours. A missing reset
-// time is assumed half a week away.
-func projectedWeekly(a account, now time.Time) float64 {
-	elapsed := weekWindow / 2
-	if a.WeeklyResetAt != nil {
-		elapsed = weekWindow - a.WeeklyResetAt.Sub(now)
-	}
-	elapsed = min(max(elapsed, minElapsed), weekWindow)
-	return *a.Weekly * float64(weekWindow) / float64(elapsed)
+// The cube makes the week a slow discouragement: it costs 1% of the score at
+// 20% used, 13% at 50%, 51% at 80% and 97% at 99%. Multiplying, rather than
+// using the week as a tie-break, is what keeps an idle account with a nearly
+// spent week (agy's 5h window stays near 0% then) from beating the rest.
+func score(a account) float64 {
+	five, week := *a.Five/100, *a.Weekly/100
+	return (1 - five) * (1 - week*week*week)
 }
 
 // busy reports whether the account's 5h window is nearly used up.
 func busy(a account) bool { return *a.Five >= fiveHourBusy }
 
-// lessUsed reports whether a's week is further behind than b's: the lower
-// projectedWeekly, then the lower 5h usage. Both must have known figures.
-func lessUsed(a, b account, now time.Time) bool {
-	if pa, pb := projectedWeekly(a, now), projectedWeekly(b, now); pa != pb {
-		return pa < pb
+// better reports whether a should get the launch over b: the higher score, then
+// the sooner weekly reset, whose leftover allowance expires first. An unknown
+// reset counts as a full week away.
+func better(a, b account, now time.Time) bool {
+	if sa, sb := score(a), score(b); sa != sb {
+		return sa > sb
 	}
-	return *a.Five < *b.Five
+	return weeklyResetIn(a, now) < weeklyResetIn(b, now)
+}
+
+func weeklyResetIn(a account, now time.Time) time.Duration {
+	if a.WeeklyResetAt == nil {
+		return weekWindow
+	}
+	return a.WeeklyResetAt.Sub(now)
 }
 
 // fiveResetIn is the time until the 5h window resets; unknown counts as a
@@ -423,47 +412,28 @@ func fiveResetIn(a account, now time.Time) time.Duration {
 func best(accts []account) string { return bestAt(accts, time.Now()) }
 
 // bestAt picks among the enabled accounts whose both figures are known and
-// under 100% (a used-up week or 5h window is never picked).
-//
-// 5h usage comes first, to keep any one account from hitting its 5h cap while
-// others are idle: among the accounts that aren't busy, those within
-// fiveHourTie of the lowest 5h usage are tied, and the least used week among
-// them wins (see lessUsed). The group is measured from the lowest, not between
-// pairs: "within 10 points" isn't transitive, so a pairwise rule would make the
-// answer depend on the order of the accounts.
-//
-// When every account is busy, the one whose 5h window resets soonest wins, as
-// it frees up first. Remaining ties go to the earlier account.
+// under 100% (a used-up week or 5h window is never picked): the best score wins
+// (see better). When every one of them is busy, the one whose 5h window resets
+// soonest wins instead, as it frees up first. Remaining ties go to the earlier
+// account.
 func bestAt(accts []account, now time.Time) string {
-	var free, full []account
+	var open []account
+	allBusy := true
 	for _, a := range accts {
 		a = effective(a, now)
 		if a.Disabled || a.Five == nil || a.Weekly == nil || a.maxed() {
 			continue
 		}
-		if busy(a) {
-			full = append(full, a)
-		} else {
-			free = append(free, a)
-		}
+		open = append(open, a)
+		allBusy = allBusy && busy(a)
 	}
-	if len(free) > 0 {
-		lowest := *free[0].Five
-		for _, a := range free {
-			lowest = min(lowest, *a.Five)
-		}
-		return first(free, func(a, b account) bool {
-			if ta, tb := *a.Five <= lowest+fiveHourTie, *b.Five <= lowest+fiveHourTie; ta != tb {
-				return ta
+	return first(open, func(a, b account) bool {
+		if allBusy {
+			if ra, rb := fiveResetIn(a, now), fiveResetIn(b, now); ra != rb {
+				return ra < rb
 			}
-			return lessUsed(a, b, now)
-		})
-	}
-	return first(full, func(a, b account) bool {
-		if ra, rb := fiveResetIn(a, now), fiveResetIn(b, now); ra != rb {
-			return ra < rb
 		}
-		return lessUsed(a, b, now)
+		return better(a, b, now)
 	})
 }
 
