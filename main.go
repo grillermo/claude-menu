@@ -12,11 +12,13 @@
 //     section, keeping the picker open
 //   - enable account:  the reverse, shown only on a disabled row
 //
-// With --auto it skips the UI and prints the enabled account used the least
-// per hour of its own week (7d% / elapsed share of its week, see
-// projectedWeekly), so all accounts are used at the same rate; an account at 90%+ of its 5h window
-// only gets it when all are, and any at 100% in either window never does (see
-// better). If none qualifies it shows the picker, unless --unattended, which
+// With --auto it skips the UI and balances the 5h windows, so that no single
+// account gets locked while the others sit idle: the launch goes to the enabled
+// account with the lowest 5h usage. Accounts within 10 points of the lowest tie,
+// and among those the one used the least per hour of its own week wins (7d% /
+// elapsed share of its week, see projectedWeekly). An account at 90%+ of its 5h
+// window only gets it when all are, and any at 100% in either window never does (see
+// bestAt). If none qualifies it shows the picker, unless --unattended, which
 // prints the first enabled account not known to be maxed (or the first
 // enabled one) instead. --args "<text>" is shown in the header only.
 //
@@ -351,9 +353,9 @@ const (
 	// minElapsed floors how much of its week an account has used up, for
 	// projectedWeekly.
 	minElapsed = 12 * time.Hour
-	// tieMargin is how close two projections (in weekly points) must be to
-	// count as a tie, broken by the lower 5h usage.
-	tieMargin = 1.0
+	// fiveHourTie is how far above the lowest 5h usage, in points, an account
+	// can be and still count as tied with it, leaving the choice to the week.
+	fiveHourTie = 10.0
 )
 
 // effective returns the account's usage as of now: a window whose reset time
@@ -376,11 +378,10 @@ func effective(a account, now time.Time) account {
 // fraction of its week. Lower is better: that account has been used the least
 // per hour of its own week.
 //
-// The aim is to use every account at the same rate. Always launching the
-// account with the lowest rate raises its rate while the others' fall, so the
-// rates converge, whether reset times are staggered or not, and whether use
-// is light (no account will run out; they all end at about the same 7d%) or
-// heavy (they all run out at about the same point of their weeks).
+// It decides among accounts whose 5h usage is about the same (see bestAt).
+// Launching the one with the lowest rate raises its rate while the others'
+// fall, so the weeks converge as far as balancing the 5h windows allows,
+// whether reset times are staggered or not.
 //
 // It replaces (100 - 7d%) / hours-left, which blew up near a reset and let a
 // few hours' difference in reset times outweigh tens of weekly points. The
@@ -399,29 +400,11 @@ func projectedWeekly(a account, now time.Time) float64 {
 // busy reports whether the account's 5h window is nearly used up.
 func busy(a account) bool { return *a.Five >= fiveHourBusy }
 
-// better reports whether candidate a should get the launch over b (both
-// effective, qualifying accounts).
-//
-// The 5h window is a gate, not a weight: an account under fiveHourBusy can
-// run a session, so among those the lowest projectedWeekly alone decides
-// (ties within tieMargin go to the lower 5h). Multiplying by 5h headroom, as
-// before, let 5h usage swamp the weekly signal: an account in active use (5h
-// at 50%) lost to one 29 weekly points ahead of it, so launches kept going to
-// the account that had already used the most of its week. When every account
-// is busy, the one whose 5h window resets soonest wins, as it frees up first.
-func better(a, b account, now time.Time) bool {
-	if busy(a) != busy(b) {
-		return !busy(a)
-	}
-	if busy(a) {
-		ra, rb := fiveResetIn(a, now), fiveResetIn(b, now)
-		if ra != rb {
-			return ra < rb
-		}
-	}
-	pa, pb := projectedWeekly(a, now), projectedWeekly(b, now)
-	if d := pa - pb; d > tieMargin || d < -tieMargin {
-		return d < 0
+// lessUsed reports whether a's week is further behind than b's: the lower
+// projectedWeekly, then the lower 5h usage. Both must have known figures.
+func lessUsed(a, b account, now time.Time) bool {
+	if pa, pb := projectedWeekly(a, now), projectedWeekly(b, now); pa != pb {
+		return pa < pb
 	}
 	return *a.Five < *b.Five
 }
@@ -436,24 +419,65 @@ func fiveResetIn(a account, now time.Time) time.Duration {
 }
 
 // best returns the enabled account that should get the next launch (see
-// better) among those whose both figures are known and under 100% (a
-// used-up week or 5h window is never picked). Remaining ties go to the
-// earlier account. Empty string when none qualifies.
+// bestAt), or an empty string when none qualifies.
 func best(accts []account) string { return bestAt(accts, time.Now()) }
 
+// bestAt picks among the enabled accounts whose both figures are known and
+// under 100% (a used-up week or 5h window is never picked).
+//
+// 5h usage comes first, to keep any one account from hitting its 5h cap while
+// others are idle: among the accounts that aren't busy, those within
+// fiveHourTie of the lowest 5h usage are tied, and the least used week among
+// them wins (see lessUsed). The group is measured from the lowest, not between
+// pairs: "within 10 points" isn't transitive, so a pairwise rule would make the
+// answer depend on the order of the accounts.
+//
+// When every account is busy, the one whose 5h window resets soonest wins, as
+// it frees up first. Remaining ties go to the earlier account.
 func bestAt(accts []account, now time.Time) string {
-	var top *account
+	var free, full []account
 	for _, a := range accts {
 		a = effective(a, now)
 		if a.Disabled || a.Five == nil || a.Weekly == nil || a.maxed() {
 			continue
 		}
-		if top == nil || better(a, *top, now) {
-			top = &a
+		if busy(a) {
+			full = append(full, a)
+		} else {
+			free = append(free, a)
 		}
 	}
-	if top == nil {
+	if len(free) > 0 {
+		lowest := *free[0].Five
+		for _, a := range free {
+			lowest = min(lowest, *a.Five)
+		}
+		return first(free, func(a, b account) bool {
+			if ta, tb := *a.Five <= lowest+fiveHourTie, *b.Five <= lowest+fiveHourTie; ta != tb {
+				return ta
+			}
+			return lessUsed(a, b, now)
+		})
+	}
+	return first(full, func(a, b account) bool {
+		if ra, rb := fiveResetIn(a, now), fiveResetIn(b, now); ra != rb {
+			return ra < rb
+		}
+		return lessUsed(a, b, now)
+	})
+}
+
+// first returns the email of the account that less puts ahead of the rest,
+// the earliest on a tie; empty when there are none.
+func first(accts []account, less func(a, b account) bool) string {
+	if len(accts) == 0 {
 		return ""
+	}
+	top := accts[0]
+	for _, a := range accts[1:] {
+		if less(a, top) {
+			top = a
+		}
 	}
 	return top.Email
 }
