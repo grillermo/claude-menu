@@ -7,7 +7,7 @@
 #
 # The menu shows up every time, with the account that has the most headroom
 # floated to the top. `claude --auto` (alias `clauto`) skips the menu and
-# launches straight as that most-headroom account (`clauton` adds
+# launches straight as that account (`clauton` adds
 # --new-session), e.g. `clauto "fix the
 # failing tests"`. `claude --last` (alias `cla`) does the same with claude's own
 # --continue, resuming the newest conversation in this directory. cswap shares
@@ -244,7 +244,7 @@ _claude_menu_build() {
 # just hand it our flags, take the chosen email off stdout, and run it. Quitting
 # the picker (empty output / non-zero exit) aborts without launching.
 #
-#   --auto         let the picker choose the most-headroom account with no UI
+#   --auto         let the picker choose the account to use next, with no UI
 #   --unattended   with --auto, when nobody qualifies, take the first account
 #                  instead of showing the menu (for headless relaunches)
 # Everything after those is claude's own argv: forwarded to the launch, and
